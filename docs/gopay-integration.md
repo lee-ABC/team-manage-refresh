@@ -19,3 +19,13 @@ Schema：Team增1个可空字段，RedemptionCode增3个可空字段；新建 `g
 验证：`GOPAY_REPO=/home/leo/gopay .venv/bin/python -m pytest -q` 最终126项通过。跨仓库测试启动临时TLS/FastAPI/SQLite并调用真实GoPay Node客户端，真实API Key鉴权，验证幂等、更新AT、已用码过滤；只有上游GET用fixture替代，无真实母号副作用。未设置 `GOPAY_REPO` 时该跨仓库测试明确跳过。
 
 独立6 astra代码/架构复核尚未返回：现有连接403或Key分组删除，不能宣称通过。用户随后明确授权直接提交/push/上线，本次保留复核缺口而不标记APPROVE/CLEAR。发布保留现有未跟踪 `docker-compose.deploy.yml`、环境和数据；先发布Manager验证迁移/接口，再发布GoPay和配置加密连接，不新增备份。
+
+## 2026-12-05 发布回执
+
+业务提交 `1bf04d5` 和Python3.10测试兼容提交 `9c27718` 均已push。北京时间16:57:19上线镜像 `team-manage-refresh:gopay-9c2771829e99`，镜像内32项专项测试为31通过、1项跨仓库可选跳过；本地完整126项此前已通过。迁移前后既有数据库行按原列摘要一致，新增字段/表验证正常，未导入真实母号或生成真实兑换码。
+
+保留原环境、compose文件、数据卷与端口。部署沿用 `/opt/team-manage-refresh/docker-compose.yml` 和 `docker-compose.deploy.yml`，额外叠加 `/opt/team-manager-releases/gopay-integration-20261205/image.yml` 指向本轮镜像；后续容器操作应保留此镜像覆盖。
+
+首次发布因Python默认UA探针被站点返回1010/403而自动恢复基线，核对实际Node调用后修正探针重新发布。本机健康200、公网及本机未鉴权401；随后新API Key经公网真实鉴权200。北京时间17:00:26，40 GoPay加密连接revision1已验证保存，不在代码/日志暴露Key；尚未调用真实批量导入。
+
+没有新增备份。发布证据在 `/opt/team-manager-releases/gopay-integration-20261205/`，跨端连接及GoPay发布详见GoPay仓库 `docs/quota-team-manager.md`。独立6 astra复核仍不可用，按用户明确授权上线，不宣称复核通过。
