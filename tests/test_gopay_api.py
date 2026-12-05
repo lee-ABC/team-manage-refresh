@@ -89,7 +89,7 @@ class GoPayApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_import_supports_deployed_python_310_asyncio_surface(self):
         # The deployed Docker image is Python 3.10: asyncio.timeout is 3.11+.
-        with patch.object(asyncio, 'timeout', None):
+        with patch.object(asyncio, 'timeout', None, create=True):
             response = await self.client.post('/admin/integrations/gopay/import',
                 headers={'X-API-Key': 'fixture-api-key'}, json=self.payload())
         self.assertEqual(response.status_code, 200, response.text)
