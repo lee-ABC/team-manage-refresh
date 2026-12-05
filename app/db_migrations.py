@@ -60,6 +60,19 @@ def run_auto_migration():
         cursor = conn.cursor()
         
         migrations_applied = []
+        # Additive, nullable fields preserve every legacy Team/code. New tables
+        # are created by Base.metadata.create_all before this migration.
+        for table, column, declaration in (
+            ("teams", "managed_seat_type", "VARCHAR(20)"),
+            ("redemption_codes", "bound_team_id", "INTEGER"),
+            ("redemption_codes", "bound_workspace_id", "VARCHAR(100)"),
+            ("redemption_codes", "issued_by_request_id", "VARCHAR(36)"),
+        ):
+            if table_exists(cursor, table) and not column_exists(cursor, table, column):
+                cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+                migrations_applied.append(f"{table}.{column}")
+        cursor.execute("CREATE INDEX IF NOT EXISTS ix_redemption_codes_bound_team_id ON redemption_codes(bound_team_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS ix_redemption_codes_issued_by_request_id ON redemption_codes(issued_by_request_id)")
         
         # 检查并添加质保相关字段
         if not column_exists(cursor, "redemption_codes", "has_warranty"):

@@ -159,6 +159,7 @@ class TeamService:
         current_time = get_now()
         reserve_conditions = [
             Team.id == team_id,
+            Team.managed_seat_type.is_(None),
             Team.pool_type == pool_type,
             Team.status == "active",
             Team.current_members < Team.max_members,
@@ -181,6 +182,8 @@ class TeamService:
             team = await db_session.get(Team, team_id)
             if not team:
                 return {"success": False, "error": f"目标 Team {team_id} 不存在"}
+            if team.managed_seat_type:
+                return {"success": False, "error": "GoPay母号的标准席位仅供其绑定兑换码使用"}
             if team.pool_type != pool_type:
                 return {"success": False, "error": f"目标 Team {team_id} 不属于当前兑换池"}
             if warranty_required is not None and team.warranty_seat_enabled != bool(warranty_required):
@@ -444,6 +447,9 @@ class TeamService:
         db_session: AsyncSession,
     ) -> int:
         """将远端同步人数与本地仍活跃占位合并，避免短暂同步延迟把人数回写变小。"""
+        if team.managed_seat_type == "default":
+            # Mixed standard/prolite totals must never overwrite standard inventory.
+            return team.current_members
         await db_session.flush()
         active_mapping_count = await self._get_active_mapping_count(team.id, db_session)
         observed_count = int(observed_member_count or 0)
@@ -1210,6 +1216,8 @@ class TeamService:
                 return {"success": False, "error": f"Team ID {team_id} 不存在"}
 
             account_id = self._normalize_account_id(account_id)
+            if team.managed_seat_type == "default" and (account_id and account_id != team.account_id or max_members is not None and max_members != team.max_members):
+                return {"success": False, "error": "GoPay母号的空间和标准席位数量由实时核验维护，请从GoPay重新导入"}
 
             # 2. 更新属性
             if email:
@@ -1727,6 +1735,10 @@ class TeamService:
                     f"未找到 ID 为 {team_id} 的 Team",
                 )
 
+            if team.managed_seat_type == "default":
+                from app.services.gopay import gopay_service
+                return await gopay_service.sync_managed_team(team, db_session)
+
             # 2. 确保 AT Token 有效
             access_token = await self.ensure_access_token(team, db_session, force_refresh=force_refresh)
             if not access_token:
@@ -2199,6 +2211,10 @@ class TeamService:
                     "error": f"Team ID {team_id} 不存在"
                 }
 
+            if team.managed_seat_type == "default":
+                from app.services.gopay import gopay_service
+                return await gopay_service.managed_members(team, db_session)
+
             # 2. 确保 AT Token 有效
             access_token = await self.ensure_access_token(team, db_session)
             if not access_token:
@@ -2451,6 +2467,9 @@ class TeamService:
                     "team_not_found",
                     f"未找到 ID 为 {team_id} 的 Team",
                 )
+
+            if team.managed_seat_type == "default":
+                return self._admin_error("gopay_bound_code_required", "GoPay母号请使用其绑定兑换码邀请标准成员，避免占用已发码席位")
 
             # 2. 检查 Team 状态
             if team.status == "full":
@@ -2895,6 +2914,13 @@ class TeamService:
                     "该 Team 的登录凭证已过期，且自动刷新失败，请重新登录或重新导入",
                 )
 
+            if team.managed_seat_type == "default":
+                from app.services.gopay import gopay_service
+                snapshot = await gopay_service.reader(access_token, team.email.strip().lower(), team.account_id, db_session)
+                targets = [row for row in snapshot["members"] if row.get("id") == user_id]
+                if len(targets) != 1 or targets[0].get("role") != "standard-user" or email and targets[0].get("email", "").strip().lower() != email.strip().lower():
+                    return self._admin_error("protected_member", "只能删除已核验的标准子号，不能操作母号或高级子号")
+
             # 3. 调用 ChatGPT API 删除成员
             delete_result = await self.chatgpt_service.delete_member(
                 access_token,
@@ -3044,6 +3070,7 @@ class TeamService:
                 Team.status == "active",
                 Team.current_members < Team.max_members,
                 Team.pool_type == pool_type,
+                Team.managed_seat_type.is_(None),
             ]
             self._append_warranty_seat_condition(conditions, warranty_required)
             stmt = select(Team).where(*conditions)

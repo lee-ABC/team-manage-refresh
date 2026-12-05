@@ -36,6 +36,7 @@ class Team(Base):
     last_sync = Column(DateTime, comment="最后同步时间")
     created_at = Column(DateTime, default=get_now, comment="创建时间")
     pool_type = Column(String(20), default="normal", comment="池类型: normal/welfare")
+    managed_seat_type = Column(String(20), nullable=True, comment="GoPay导入仅管理default标准席位；旧Team保持空")
 
     # 关系
     team_accounts = relationship("TeamAccount", back_populates="team", cascade="all, delete-orphan")
@@ -117,6 +118,9 @@ class RedemptionCode(Base):
     warranty_expires_at = Column(DateTime, comment="质保到期时间(首次使用后根据质保时长计算)")
     pool_type = Column(String(20), default="normal", comment="兑换池类型: normal/welfare")
     reusable_by_seat = Column(Boolean, default=False, comment="是否可按席位重复使用")
+    bound_team_id = Column(Integer, nullable=True, index=True)
+    bound_workspace_id = Column(String(100), nullable=True)
+    issued_by_request_id = Column(String(36), nullable=True, index=True)
 
     # 关系
     redemption_records = relationship("RedemptionRecord", back_populates="redemption_code")
@@ -192,3 +196,33 @@ class Setting(Base):
     __table_args__ = (
         Index("idx_key", "key"),
     )
+
+
+class GoPayImportReceipt(Base):
+    __tablename__ = "gopay_import_receipts"
+    request_id = Column(String(36), primary_key=True)
+    identity_digest = Column(String(64), nullable=False)
+    source_instance = Column(String(40), nullable=False)
+    source_group_id = Column(Integer, nullable=False)
+    email = Column(String(255), nullable=False)
+    workspace_id = Column(String(100), nullable=False)
+    team_id = Column(Integer, nullable=False)
+    standard_paid = Column(Integer, nullable=False)
+    standard_available = Column(Integer, nullable=False)
+    generated_count = Column(Integer, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=get_now, nullable=False)
+
+
+class GoPayRedemptionAttempt(Base):
+    __tablename__ = "gopay_redemption_attempts"
+    code = Column(String(32), primary_key=True)
+    team_id = Column(Integer, nullable=False, index=True)
+    workspace_id = Column(String(100), nullable=False)
+    email = Column(String(255), nullable=False)
+    state = Column(String(20), nullable=False)
+    attempt_id = Column(String(36), nullable=False)
+    http_status = Column(Integer, nullable=True)
+    previous_attempts = Column(Text, default="[]", nullable=False)
+    created_at = Column(DateTime, default=get_now, nullable=False)
+    updated_at = Column(DateTime, default=get_now, onupdate=get_now, nullable=False)

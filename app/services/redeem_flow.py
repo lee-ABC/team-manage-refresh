@@ -123,6 +123,10 @@ class RedeemFlowService:
         针对 aiosqlite 进行优化，避免 greenlet_spawn 报错
         """
         try:
+            from app.services.gopay_redemption import get_bound_code, verify_bound_code
+            bound = await get_bound_code(code, db_session)
+            if bound:
+                return await verify_bound_code(bound, db_session)
             # 1. 验证兑换码
             validate_result = await self.redemption_service.validate_code(code, db_session)
 
@@ -266,6 +270,7 @@ class RedeemFlowService:
                 Team.status == "active",
                 Team.current_members < Team.max_members,
                 Team.pool_type == pool_type,
+                Team.managed_seat_type.is_(None),
             ]
             self.team_service._append_warranty_seat_condition(conditions, warranty_required)
             stmt = select(Team).where(*conditions)
@@ -324,6 +329,10 @@ class RedeemFlowService:
         if not normalized_email:
             return {"success": False, "error": "邮箱不能为空"}
         email = normalized_email
+
+        from app.services.gopay_redemption import get_bound_code, redeem_bound_code
+        if await get_bound_code(code, db_session):
+            return await redeem_bound_code(email, code, team_id, db_session)
 
         last_error = "未知错误"
         max_retries = 5

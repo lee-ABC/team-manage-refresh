@@ -95,7 +95,8 @@ class ChatGPTService:
         headers: Dict[str, str],
         json_data: Optional[Dict[str, Any]] = None,
         db_session: Optional[DBAsyncSession] = None,
-        identifier: str = "default"
+        identifier: str = "default",
+        max_attempts: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         发送 HTTP 请求 (使用持久化隔离会话，提高 CF 通过率并防止污染)
@@ -128,7 +129,8 @@ class ChatGPTService:
             if k not in headers:
                 headers[k] = v
 
-        for attempt in range(self.MAX_RETRIES):
+        attempts = 1 if max_attempts == 1 else self.MAX_RETRIES
+        for attempt in range(attempts):
             try:
                 # 随机微小延迟，模拟真实用户行为
                 if attempt > 0:
@@ -178,13 +180,13 @@ class ChatGPTService:
                     return {"success": False, "status_code": status_code, "error": error_msg, "error_code": error_code}
 
                 if status_code >= 500:
-                    if attempt < self.MAX_RETRIES - 1:
+                    if attempt < attempts - 1:
                         continue
                     return {"success": False, "status_code": status_code, "error": f"服务器错误 {status_code}"}
 
             except Exception as e:
                 logger.error(f"请求异常: {e}")
-                if attempt < self.MAX_RETRIES - 1:
+                if attempt < attempts - 1:
                     continue
                 return {"success": False, "status_code": 0, "error": str(e)}
 
@@ -196,7 +198,9 @@ class ChatGPTService:
         account_id: str,
         email: str,
         db_session: DBAsyncSession,
-        identifier: str = "default"
+        identifier: str = "default",
+        seat_type: Optional[str] = None,
+        single_attempt: bool = False,
     ) -> Dict[str, Any]:
         """发送 Team 邀请"""
         url = f"{self.BASE_URL}/accounts/{account_id}/invites"
@@ -205,7 +209,13 @@ class ChatGPTService:
             "Authorization": f"Bearer {access_token}",
             "chatgpt-account-id": account_id
         }
-        json_data = {"email_addresses": [email], "role": "standard-user", "resend_emails": True}
+        json_data = {"email_addresses": [email], "role": "standard-user", "resend_emails": not single_attempt}
+        if seat_type is not None:
+            if seat_type != "default":
+                return {"success": False, "status_code": 0, "error": "不支持的席位类型"}
+            json_data["seat_type"] = seat_type
+        if single_attempt:
+            return await self._make_request("POST", url, headers, json_data, db_session, identifier, max_attempts=1)
         return await self._make_request("POST", url, headers, json_data, db_session, identifier)
 
     async def get_members(

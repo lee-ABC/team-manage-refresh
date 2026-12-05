@@ -563,6 +563,8 @@ app.include_router(warranty.router)
 app.include_router(auth.router)
 app.include_router(admin.router)
 app.include_router(api.router)
+from app.routes import gopay
+app.include_router(gopay.router)
 
 
 @app.get("/login", response_class=HTMLResponse)
