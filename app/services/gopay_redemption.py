@@ -1,11 +1,38 @@
 """Redemption for bound standard-seat codes, preserving uncertain writes."""
 import json
 from uuid import uuid4
-from sqlalchemy import select
+from sqlalchemy import select, and_, or_
 from app.models import Team, RedemptionCode, RedemptionRecord, TeamEmailMapping, GoPayRedemptionAttempt
 from app.services.encryption import encryption_service
 from app.services.gopay import gopay_service, IntegrationError, address, begin_write, utc_iso
 from app.utils.time_utils import get_now
+
+
+def allows_managed_standard_code(code):
+    """Normal one-use non-warranty codes may consume actual standard capacity."""
+    value = code.get if isinstance(code, dict) else lambda key, default=None: getattr(code, key, default)
+    return ((value("pool_type", "normal") or "normal") == "normal" and not value("has_warranty", False)
+            and not value("reusable_by_seat", False) and not value("virtual_welfare_code", False))
+
+
+def redemption_team_mode_condition(pool_type, warranty_required, include_managed=False):
+    legacy = Team.managed_seat_type.is_(None)
+    if not include_managed or pool_type != "normal" or warranty_required is not False:
+        return legacy
+    return or_(legacy, and_(Team.managed_seat_type == "default", Team.expires_at > get_now()))
+
+
+def can_bind_manual_code(code):
+    return bool(code and allows_managed_standard_code(code) and code.issued_by_request_id is None
+        and code.bound_team_id is None and code.bound_workspace_id is None and code.status == "unused"
+        and code.used_at is None and code.used_by_email is None and code.used_team_id is None
+        and (code.expires_at is None or code.expires_at > get_now()))
+
+
+def manual_team_available(team):
+    return bool(team and team.managed_seat_type == "default" and team.pool_type == "normal"
+        and not team.warranty_seat_enabled and team.status in ("active", "full")
+        and team.expires_at and team.expires_at > get_now())
 
 
 async def get_bound_code(code, db):
@@ -19,7 +46,7 @@ async def verify_bound_code(code, db):
     reason = None
     if code.status != "unused":
         reason = "邀请结果待核对，请联系管理员核对原邮箱" if code.status == "redeeming" else "兑换码已使用或停用"
-    elif not code.expires_at or code.expires_at <= get_now():
+    elif (code.expires_at is not None and code.expires_at <= get_now()) or (code.issued_by_request_id is not None and code.expires_at is None):
         reason = "兑换码已过期"
     elif not team or team.account_id != code.bound_workspace_id or team.managed_seat_type != "default" or team.pool_type != "normal":
         reason = "兑换码绑定的母号不可用"
@@ -85,13 +112,15 @@ async def reconcile_visible(team, snapshot, db):
         await finish_visible(team, row, snapshot, db)
 
 
-async def redeem_bound_code(email, code_text, requested_team_id, db, service=None):
+async def redeem_bound_code(email, code_text, requested_team_id, db, service=None, *, bind_unbound=False):
     service = service or gopay_service
     from app.services.redeem_flow import _team_lock_manager
-    row = await get_bound_code(code_text, db)
+    row = await db.scalar(select(RedemptionCode).where(RedemptionCode.code == code_text)) if bind_unbound else await get_bound_code(code_text, db)
     if not row:
         return {"success": False, "error": "兑换码绑定信息不存在"}
-    team_id, code_id = row.bound_team_id, row.id
+    if row.bound_team_id is None and (not bind_unbound or not requested_team_id or not can_bind_manual_code(row)):
+        return {"success": False, "error": "当前兑换码不可用于母号标准席位"}
+    team_id, code_id = row.bound_team_id or requested_team_id, row.id
     if requested_team_id is not None and requested_team_id != team_id:
         return {"success": False, "error": "此兑换码只能加入其绑定的母号"}
     email = address(email)
@@ -103,6 +132,9 @@ async def redeem_bound_code(email, code_text, requested_team_id, db, service=Non
             if not team or team.managed_seat_type != "default" or team.pool_type != "normal":
                 raise IntegrationError("TEAM_UNAVAILABLE", "绑定母号已变化或不可用")
             code = await db.get(RedemptionCode, code_id, populate_existing=True)
+            unbound = bool(bind_unbound and can_bind_manual_code(code))
+            if unbound and not manual_team_available(team):
+                raise IntegrationError("TEAM_UNAVAILABLE", "当前母号不接受普通非质保码或已到期")
             attempt = await db.get(GoPayRedemptionAttempt, code_text, populate_existing=True)
             if attempt and attempt.state in ("accepted", "invited"):
                 if not code or code.bound_team_id != team_id or code.bound_workspace_id != team.account_id or attempt.team_id != team_id or attempt.workspace_id != team.account_id or attempt.email != email or code.status != "used" or code.used_by_email != email or code.used_team_id != team_id:
@@ -116,10 +148,15 @@ async def redeem_bound_code(email, code_text, requested_team_id, db, service=Non
             await begin_write(db)
             team = await db.get(Team, team_id, populate_existing=True)
             code = await db.get(RedemptionCode, code_id, populate_existing=True)
-            if not team or (team.email, team.account_id, team.access_token_encrypted) != original or team.managed_seat_type != "default" or team.pool_type != "normal" or not code or code.bound_team_id != team_id or code.bound_workspace_id != team.account_id:
+            unbound = bool(bind_unbound and can_bind_manual_code(code))
+            binding_matches = bool(code and team and (unbound or (code.bound_team_id == team_id and code.bound_workspace_id == team.account_id)))
+            if not team or (team.email, team.account_id, team.access_token_encrypted) != original or team.managed_seat_type != "default" or team.pool_type != "normal" or not binding_matches or (unbound and not manual_team_available(team)):
                 raise IntegrationError("SOURCE_CHANGED", "核验期间母号或兑换码发生变化")
             attempt = await db.get(GoPayRedemptionAttempt, code_text, populate_existing=True)
-            if attempt and (attempt.team_id != team_id or attempt.workspace_id != team.account_id):
+            # Only a definite rejection releases a manual code for another Team.
+            # Submitted/unknown receipts always keep their original target.
+            may_retarget = unbound and attempt and attempt.state == "rejected"
+            if attempt and not may_retarget and (attempt.team_id != team_id or attempt.workspace_id != team.account_id):
                 raise IntegrationError("SOURCE_CHANGED", "原邀请断点属于其他空间，未重复发送")
             if attempt and attempt.state in ("submitted", "unknown", "accepted", "invited"):
                 if attempt.email != email:
@@ -134,7 +171,7 @@ async def redeem_bound_code(email, code_text, requested_team_id, db, service=Non
                 await service.apply_snapshot(team, snapshot, db)
                 await db.commit()
                 return success(team) if confirmed else {"success": False, "error": "原邀请结果仍待核对，未重复发送邀请"}
-            if code.status != "unused" or not code.expires_at or code.expires_at <= get_now():
+            if code.status != "unused" or (code.expires_at is not None and code.expires_at <= get_now()) or (code.issued_by_request_id is not None and code.expires_at is None):
                 raise IntegrationError("CODE_UNAVAILABLE", "兑换码已使用、停用或过期")
             if email in snapshot["all_member_emails"] or email in snapshot["all_invite_emails"]:
                 raise IntegrationError("ALREADY_MEMBER", "该邮箱已在空间或已有待邀请，本次不消耗兑换码")
@@ -150,10 +187,15 @@ async def redeem_bound_code(email, code_text, requested_team_id, db, service=Non
             await service.apply_snapshot(team, snapshot, db)
             if team.current_members >= team.max_members:
                 raise IntegrationError("NO_STANDARD_SEAT", "母号当前没有可用标准席位")
+            if unbound:
+                code.bound_team_id, code.bound_workspace_id = team_id, team.account_id
             history = []
             if attempt:
                 history = json.loads(attempt.previous_attempts or "[]")
-                history.append({"attemptId": attempt.attempt_id, "email": attempt.email, "state": attempt.state, "httpStatus": attempt.http_status})
+                history.append({"attemptId": attempt.attempt_id, "email": attempt.email, "state": attempt.state,
+                    "httpStatus": attempt.http_status, "teamId": attempt.team_id, "workspaceId": attempt.workspace_id})
+                if may_retarget:
+                    attempt.team_id, attempt.workspace_id = team_id, team.account_id
             else:
                 attempt = GoPayRedemptionAttempt(code=code_text, team_id=team_id, workspace_id=team.account_id)
                 db.add(attempt)
@@ -191,6 +233,8 @@ async def redeem_bound_code(email, code_text, requested_team_id, db, service=Non
             if not confirmed:
                 if 400 <= http_status < 500:
                     attempt.state, code.status = "rejected", "unused"
+                    if code.issued_by_request_id is None:
+                        code.bound_team_id, code.bound_workspace_id = None, None
                 else:
                     attempt.state = "unknown"
             if http_status != 200:
@@ -203,7 +247,7 @@ async def redeem_bound_code(email, code_text, requested_team_id, db, service=Non
             return {"success": False, "error": "邀请结果待核对，已保留席位和原请求，不重复邀请"}
         except IntegrationError as error:
             await db.rollback()
-            return {"success": False, "error": error.message}
+            return {"success": False, "error": error.message, "error_code": error.code}
         except Exception:
             await db.rollback()
             return {"success": False, "error": "标准席位兑换结果待核对，请勿重复提交其他邮箱"}

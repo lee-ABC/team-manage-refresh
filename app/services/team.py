@@ -3076,6 +3076,7 @@ class TeamService:
         db_session: AsyncSession,
         pool_type: str = "normal",
         warranty_required: Optional[bool] = None,
+        include_managed: bool = False,
     ) -> Dict[str, Any]:
         """
         获取可用的 Team 列表 (用于用户兑换页面)
@@ -3087,12 +3088,13 @@ class TeamService:
             结果字典,包含 success, teams, error
         """
         try:
+            from app.services.gopay_redemption import redemption_team_mode_condition
             # 查询 status='active' 且 current_members < max_members 的 Team
             conditions = [
                 Team.status == "active",
                 Team.current_members < Team.max_members,
                 Team.pool_type == pool_type,
-                Team.managed_seat_type.is_(None),
+                redemption_team_mode_condition(pool_type, warranty_required, include_managed),
             ]
             self._append_warranty_seat_condition(conditions, warranty_required)
             stmt = select(Team).where(*conditions)

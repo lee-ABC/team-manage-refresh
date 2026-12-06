@@ -22,6 +22,7 @@ from app.services.settings import (
     WARRANTY_EXPIRATION_MODE_REFRESH_ON_REDEEM,
 )
 from app.utils.time_utils import get_now
+from app.services.gopay_redemption import allows_managed_standard_code, redemption_team_mode_condition
 
 logger = logging.getLogger(__name__)
 
@@ -207,6 +208,7 @@ class RedeemFlowService:
                     db_session,
                     pool_type=pool_type,
                     warranty_required=warranty_required,
+                    include_managed=allows_managed_standard_code(code_meta),
                 )
 
                 if not teams_result["success"]:
@@ -247,6 +249,7 @@ class RedeemFlowService:
         exclude_team_ids: Optional[List[int]] = None,
         pool_type: str = "normal",
         warranty_required: Optional[bool] = None,
+        include_managed: bool = False,
     ) -> Dict[str, Any]:
         """
         自动选择一个可用的 Team。
@@ -270,7 +273,7 @@ class RedeemFlowService:
                 Team.status == "active",
                 Team.current_members < Team.max_members,
                 Team.pool_type == pool_type,
-                Team.managed_seat_type.is_(None),
+                redemption_team_mode_condition(pool_type, warranty_required, include_managed),
             ]
             self.team_service._append_warranty_seat_condition(conditions, warranty_required)
             stmt = select(Team).where(*conditions)
@@ -396,11 +399,27 @@ class RedeemFlowService:
                                 exclude_team_ids=sorted(excluded_team_ids) if excluded_team_ids else None,
                                 pool_type=pool_type,
                                 warranty_required=warranty_required,
+                                include_managed=allows_managed_standard_code(code_meta),
                             )
                             if not select_res["success"]:
                                 return {"success": False, "error": select_res["error"]}
                             team_id_final = select_res["team_id"]
                             current_target_team_id = team_id_final
+
+                    managed_mode = await db_session.scalar(select(Team.managed_seat_type).where(Team.id == team_id_final))
+                    if managed_mode is not None:
+                        if managed_mode != "default" or not allows_managed_standard_code(code_meta):
+                            return {"success": False, "error": "此母号标准席位仅支持普通非质保单次兑换码"}
+                        # The code lock above serializes an unbound code across targets;
+                        # the shared flow owns the Team lock and durable invitation receipt.
+                        managed_result = await redeem_bound_code(email, code, team_id_final, db_session, bind_unbound=True)
+                        if not selected_team_locked and managed_result.get("error_code") in {"NO_STANDARD_SEAT", "ALREADY_MEMBER"}:
+                            # These two errors are raised before any invitation is submitted.
+                            excluded_team_ids.add(team_id_final)
+                            current_target_team_id = None
+                            last_error = managed_result["error"]
+                            continue
+                        return managed_result
 
                     # 使用 Team 锁序列化对该账户的操作，防止并发冲突
                     async with _team_lock_manager.acquire(team_id_final):
