@@ -2,7 +2,7 @@ import tempfile
 import unittest
 import asyncio
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 from uuid import uuid4
 import httpx
 from fastapi import FastAPI, Request, HTTPException
@@ -40,7 +40,10 @@ class GoPayApiTests(unittest.IsolatedAsyncioTestCase):
 
         app.dependency_overrides[get_db] = database
         app.dependency_overrides[require_admin] = authenticate
-        self.service_patch = patch.object(routes, 'gopay_service', GoPayIntegrationService(reader=reader))
+        self.service = GoPayIntegrationService(reader=reader)
+        self.service.chatgpt.refresh_access_token_with_session_token = AsyncMock(return_value={
+            'success': True, 'access_token': 'new-private-access-token-fixture', 'session_token': 'new-private-session-token-fixture'})
+        self.service_patch = patch.object(routes, 'gopay_service', self.service)
         self.service_patch.start()
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://fixture')
 
@@ -93,6 +96,37 @@ class GoPayApiTests(unittest.IsolatedAsyncioTestCase):
             response = await self.client.post('/admin/integrations/gopay/import',
                 headers={'X-API-Key': 'fixture-api-key'}, json=self.payload())
         self.assertEqual(response.status_code, 200, response.text)
+
+    async def test_session_import_and_refresh_only_endpoint_are_authenticated_and_private(self):
+        payload = {**self.payload(), 'session_token': 'private-session-token-fixture'}
+        headers = {'X-API-Key': 'fixture-api-key'}
+        imported = await self.client.post('/admin/integrations/gopay/import', headers=headers, json=payload)
+        self.assertEqual(imported.status_code, 200, imported.text)
+        self.assertTrue(imported.json()['data']['sessionRefreshConfigured'])
+        update = {key: value for key, value in payload.items() if key not in ('request_id', 'access_token')}
+        route = '/admin/integrations/gopay/refresh-credentials'
+        self.assertEqual((await self.client.post(route, json=update)).status_code, 401)
+        response = await self.client.post(route, headers=headers, json=update)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers['cache-control'], 'private, no-store')
+        self.assertTrue(response.json()['data']['sessionRefreshConfigured'])
+        self.assertNotIn('private', response.text)
+        self.assertNotIn('access_token', response.text)
+
+    async def test_refresh_only_rejects_foreign_source_and_never_echoes_malformed_session(self):
+        payload = self.payload()
+        headers = {'X-API-Key': 'fixture-api-key'}
+        self.assertEqual((await self.client.post('/admin/integrations/gopay/import', headers=headers, json=payload)).status_code, 200)
+        update = {key: value for key, value in payload.items() if key not in ('request_id', 'access_token')}
+        update['session_token'] = 'private-session-token-fixture'
+        route = '/admin/integrations/gopay/refresh-credentials'
+        wrong = await self.client.post(route, headers=headers, json={**update, 'source_group_id': 99999})
+        self.assertEqual(wrong.status_code, 409)
+        self.service.chatgpt.refresh_access_token_with_session_token.assert_not_awaited()
+        invalid = await self.client.post(route, headers=headers, json={**update, 'session_token': 'private-session\r\nInjected: yes'})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertNotIn('private-session', invalid.text)
+        self.service.chatgpt.refresh_access_token_with_session_token.assert_not_awaited()
 
 
 if __name__ == '__main__':

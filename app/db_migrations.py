@@ -64,6 +64,7 @@ def run_auto_migration():
         # are created by Base.metadata.create_all before this migration.
         for table, column, declaration in (
             ("teams", "managed_seat_type", "VARCHAR(20)"),
+            ("teams", "last_token_refresh_at", "DATETIME"),
             ("redemption_codes", "bound_team_id", "INTEGER"),
             ("redemption_codes", "bound_workspace_id", "VARCHAR(100)"),
             ("redemption_codes", "issued_by_request_id", "VARCHAR(36)"),

@@ -23,6 +23,7 @@ class GoPayMigrationTests(unittest.TestCase):
             for name in ['bound_team_id', 'bound_workspace_id', 'issued_by_request_id']:
                 db.execute('ALTER TABLE redemption_codes DROP COLUMN ' + name)
             db.execute('ALTER TABLE teams DROP COLUMN managed_seat_type')
+            db.execute('ALTER TABLE teams DROP COLUMN last_token_refresh_at')
             db.execute("INSERT INTO teams(id,email,account_id,access_token_encrypted,current_members,max_members,status,pool_type) VALUES(1,'legacy@example.test','legacy-space','unchanged-cipher',4,6,'active','normal')")
             db.execute("INSERT INTO redemption_codes(id,code,status,pool_type) VALUES(1,'LEGACY-CODE','unused','normal')")
             db.commit()
@@ -36,6 +37,7 @@ class GoPayMigrationTests(unittest.TestCase):
             self.assertEqual(before_team, db.execute('SELECT email,account_id,access_token_encrypted,current_members,max_members,status,pool_type FROM teams').fetchone())
             self.assertEqual(before_code, db.execute('SELECT code,status,pool_type FROM redemption_codes').fetchone())
             self.assertIsNone(db.execute('SELECT managed_seat_type FROM teams').fetchone()[0])
+            self.assertIsNone(db.execute('SELECT last_token_refresh_at FROM teams').fetchone()[0])
             self.assertEqual(db.execute('SELECT bound_team_id,bound_workspace_id,issued_by_request_id FROM redemption_codes').fetchone(), (None, None, None))
             db.close()
 

@@ -949,6 +949,7 @@
                     {% if team.account_role and team.account_role != 'account-owner' %}
                     <span class="role-hint" title="账号角色: {{ team.account_role }}">已降级</span>
                     {% endif %}
+                    <div class="text-muted small" style="font-size: 11px; margin-top: 3px;">上次刷新：{% if team.last_token_refresh_at %}{{ team.last_token_refresh_at|format_datetime }}{% else %}未刷新{% endif %}</div>
                 </td>
                 <td data-label="Account ID"><span class="text-muted small">{{ team.account_id or '-' }}</span></td>
                 <td data-label="Team 名称">{{ team.team_name or '-' }}</td>

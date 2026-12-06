@@ -138,14 +138,14 @@
             <label for="tokenRefreshInterval">刷新检查间隔 (分钟)</label>
             <input type="number" id="tokenRefreshInterval" name="interval_minutes"
                 value="{{ token_refresh_interval_minutes or '30' }}" min="5" max="1440" class="form-control">
-            <p class="form-help">建议 30 分钟。</p>
+            <p class="form-help">建议 30 分钟。已同步Session会话的GoPay母号按此间隔更新AT；无需重复登录或修改2FA。</p>
         </div>
 
         <div class="form-group">
             <label for="tokenRefreshWindow">提前刷新窗口 (小时)</label>
             <input type="number" id="tokenRefreshWindow" name="window_hours"
                 value="{{ token_refresh_window_hours or '2' }}" min="1" max="24" class="form-control">
-            <p class="form-help">AT 距过期小于该窗口时触发刷新。</p>
+            <p class="form-help">普通Team在AT距过期小于该窗口时刷新；GoPay母号的Session刷新每轮执行，不受此窗口限制。</p>
         </div>
 
         <div class="form-group">

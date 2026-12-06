@@ -1,7 +1,7 @@
 """Authenticated, machine-to-machine GoPay integration."""
 import logging
 import asyncio
-from typing import Literal
+from typing import Literal, Optional
 from uuid import UUID
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
@@ -41,6 +41,16 @@ class MotherImport(BaseModel):
     email: EmailStr
     account_id: UUID
     access_token: str = Field(min_length=16, max_length=65536, repr=False)
+    session_token: Optional[str] = Field(default=None, min_length=16, max_length=32768, repr=False)
+
+
+class RefreshCredentials(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_instance: Literal["gopay-40"]
+    source_group_id: int = Field(gt=0, strict=True)
+    email: EmailStr
+    account_id: UUID
+    session_token: str = Field(min_length=16, max_length=32768, repr=False)
 
 
 def response(data, status=200):
@@ -87,3 +97,22 @@ async def import_receipt(request_id: UUID, db: AsyncSession = Depends(get_db)):
     except Exception:
         logger.error("GoPay receipt read failed")
         return response({"success": False, "code": "READ_FAILED", "error": "原请求回执暂不可读"}, 503)
+
+
+@router.post("/refresh-credentials")
+async def refresh_credentials(payload: RefreshCredentials, db: AsyncSession = Depends(get_db)):
+    from app.services.gopay_tokens import refresh_managed_session
+    try:
+        email, workspace = str(payload.email).strip().lower(), str(payload.account_id)
+        teams = (await db.execute(select(Team.id).where(Team.account_id == workspace,
+            Team.pool_type == "normal", Team.managed_seat_type == "default"))).scalars().all()
+        if len(teams) != 1:
+            raise IntegrationError("TEAM_UNAVAILABLE", "尚未唯一关联此母号，请先导入Manager")
+        data = await asyncio.wait_for(refresh_managed_session(teams[0], db, gopay_service,
+            session_token=payload.session_token, expected_email=email, expected_workspace=workspace,
+            source_group_id=payload.source_group_id), timeout=75)
+        return response({"success": True, "data": data})
+    except IntegrationError as error:
+        return response({"success": False, "code": error.code, "error": error.message}, error.status)
+    except Exception:
+        return response({"success": False, "code": "SESSION_UNCONFIRMED", "error": "会话更新尚未确认，保留原母号和兑换记录"}, 503)

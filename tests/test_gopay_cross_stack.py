@@ -46,6 +46,13 @@ class GoPayCrossStackTests(unittest.IsolatedAsyncioTestCase):
             class UpstreamGetFixture:
                 BASE_URL = 'https://upstream.invalid/backend-api'
 
+                async def refresh_access_token_with_session_token(inner, session_token, db, account_id=None, identifier='default'):
+                    self.assertEqual(session_token, 'fixture-private-session-token')
+                    self.assertEqual(account_id, WORKSPACE)
+                    self.assertEqual(identifier, EMAIL)
+                    return {'success': True, 'access_token': 'fixture-access-token-session-refreshed',
+                            'session_token': 'fixture-rotated-session-token'}
+
                 async def _make_request(inner, method, url, headers, **options):
                     self.assertEqual(method, 'GET')
                     self.assertEqual(options['max_attempts'], 1)
@@ -134,9 +141,14 @@ const connection = {baseUrl: process.env.TM_FIXTURE_URL, apiKey: 'fixture-only-m
   assert.equal(first.generatedCount, 1); assert.equal(first.standardPaid, 2);
   const duplicate = await client.importMother(connection, input);
   assert.deepEqual(duplicate.codes, first.codes);
-  const updated = await client.importMother(connection, {...input, requestId: randomUUID(), accessToken: 'fixture-access-token-updated'});
+  const updated = await client.importMother(connection, {...input, requestId: randomUUID(), accessToken: 'fixture-access-token-updated',
+    sessionToken: 'fixture-private-session-token'});
   assert.equal(updated.teamId, first.teamId); assert.equal(updated.generatedCount, 0);
+  assert.equal(updated.sessionRefreshConfigured, true);
   assert.deepEqual(updated.codes, first.codes);
+  const refreshed = await client.refreshCredentials(connection, {...input, sessionToken: 'fixture-private-session-token'});
+  assert.equal(refreshed.teamId, first.teamId); assert.equal(refreshed.sessionRefreshConfigured, true);
+  assert.equal(JSON.stringify(refreshed).includes('private-session'), false);
   const receipt = await client.lookup(connection, input.requestId);
   assert.deepEqual(receipt.codes, first.codes);
   console.log(JSON.stringify({requestId: input.requestId, teamId: first.teamId}));
@@ -157,7 +169,7 @@ const connection = {baseUrl: process.env.TM_FIXTURE_URL, apiKey: 'fixture-only-m
 })().catch(error => {console.error(error); process.exitCode = 1;});
 """, TM_FIXTURE_REQUEST=data['requestId'])
                     self.assertEqual(result['freshUnusedCount'], 0)
-                    self.assertEqual(len(calls), 8)  # repeated request does no upstream GET
+                    self.assertEqual(len(calls), 12)  # import + session import + refresh-only; duplicate does no GET
                 finally:
                     server.should_exit = True
                     await asyncio.wait_for(task, 15)

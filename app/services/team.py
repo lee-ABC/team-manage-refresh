@@ -708,6 +708,8 @@ class TeamService:
                         team.id_token_encrypted = encryption_service.encrypt_token(new_id_token)
                     if new_rt:
                         team.refresh_token_encrypted = encryption_service.encrypt_token(new_rt)
+                    # 时间与新凭据在同一次提交中保存，失败回退不会更新时间。
+                    team.last_token_refresh_at = get_now()
                     # 成功刷新，重置错误状态
                     await self._reset_error_status(team, db_session)
                     return new_at
@@ -736,6 +738,7 @@ class TeamService:
                     logger.info(f"Team {team.id} Session Token 已更新")
                     team.session_token_encrypted = encryption_service.encrypt_token(new_st)
 
+                team.last_token_refresh_at = get_now()
                 # 成功刷新，重置错误状态
                 await self._reset_error_status(team, db_session)
                 return new_at
@@ -774,13 +777,32 @@ class TeamService:
 
         stats = {"total": len(teams), "refreshed": 0, "skipped": 0, "failed": 0}
 
-        for team in teams:
+        team_ids = [team.id for team in teams]
+        for team_id in team_ids:
+            team = await db_session.get(Team, team_id, populate_existing=True)
+            if team is None:
+                stats["skipped"] += 1
+                continue
             if team.status == "banned":
                 stats["skipped"] += 1
                 continue
 
             if not team.refresh_token_encrypted and not team.session_token_encrypted:
                 stats["skipped"] += 1
+                continue
+
+            if team.managed_seat_type == "default" and team.session_token_encrypted:
+                if not team.expires_at or team.expires_at <= get_now():
+                    stats["skipped"] += 1
+                    continue
+                from app.services.gopay import gopay_service
+                from app.services.gopay_tokens import refresh_managed_session
+                try:
+                    await asyncio.wait_for(refresh_managed_session(team_id, db_session, gopay_service), timeout=75)
+                    stats["refreshed"] += 1
+                except Exception:
+                    stats["failed"] += 1
+                    logger.warning("GoPay Team %s 会话刷新未完成，原登录态保持", team_id)
                 continue
 
             try:
@@ -3186,6 +3208,7 @@ class TeamService:
                 "device_code_auth_enabled": team.device_code_auth_enabled,
                 "warranty_seat_enabled": team.warranty_seat_enabled,
                 "last_sync": team.last_sync.isoformat() if team.last_sync else None,
+                "last_token_refresh_at": team.last_token_refresh_at.isoformat() if team.last_token_refresh_at else None,
                 "created_at": team.created_at.isoformat() if team.created_at else None
             }
 
@@ -3299,6 +3322,7 @@ class TeamService:
                     "device_code_auth_enabled": getattr(team, 'device_code_auth_enabled', False),
                     "warranty_seat_enabled": getattr(team, "warranty_seat_enabled", False),
                     "last_sync": team.last_sync.isoformat() if team.last_sync else None,
+                    "last_token_refresh_at": team.last_token_refresh_at.isoformat() if team.last_token_refresh_at else None,
                     "created_at": team.created_at.isoformat() if team.created_at else None,
                     "pool_type": getattr(team, "pool_type", "normal")
                 })

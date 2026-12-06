@@ -34,6 +34,7 @@ class Team(Base):
     warranty_seat_enabled = Column(Boolean, default=False, comment="是否作为质保兑换码分流目标 Team")
     error_count = Column(Integer, default=0, comment="连续报错次数")
     last_sync = Column(DateTime, comment="最后同步时间")
+    last_token_refresh_at = Column(DateTime, nullable=True, comment="最后成功刷新并保存凭据时间")
     created_at = Column(DateTime, default=get_now, comment="创建时间")
     pool_type = Column(String(20), default="normal", comment="池类型: normal/welfare")
     managed_seat_type = Column(String(20), nullable=True, comment="GoPay导入仅管理default标准席位；旧Team保持空")

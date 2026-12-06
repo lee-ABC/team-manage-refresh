@@ -191,7 +191,8 @@ class GoPayIntegrationService:
                 "teamId": team.id, "email": receipt.email, "workspaceId": receipt.workspace_id,
                 "standardPaid": receipt.standard_paid, "standardAvailable": receipt.standard_available,
                 "generatedCount": receipt.generated_count, "unusedCount": len(codes),
-                "codes": [row.code for row in codes], "expiresAt": utc_iso(receipt.expires_at)}
+                "codes": [row.code for row in codes], "expiresAt": utc_iso(receipt.expires_at),
+                "sessionRefreshConfigured": bool(team.session_token_encrypted)}
 
     async def lookup(self, request_id, db):
         receipt = await db.get(GoPayImportReceipt, request_id)
@@ -201,6 +202,8 @@ class GoPayIntegrationService:
         email, workspace, request_id = address(payload["email"]), str(payload["account_id"]), str(payload["request_id"])
         identity = {key: str(payload[key]) for key in ("source_instance", "source_group_id", "account_id")}
         identity.update(email=email, token_digest=hashlib.sha256(payload["access_token"].encode()).hexdigest())
+        if payload.get("session_token"):
+            identity["session_digest"] = hashlib.sha256(payload["session_token"].encode()).hexdigest()
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         existing = await db.get(GoPayImportReceipt, request_id)
         if existing:
@@ -211,9 +214,14 @@ class GoPayIntegrationService:
         if len(initial) > 1:
             raise IntegrationError("DUPLICATE_WORKSPACE", "Manager存在重复工作空间，请先核对")
         before = None if not initial else (initial[0].id, initial[0].email, initial[0].access_token_encrypted,
-            initial[0].current_members, initial[0].max_members, initial[0].status, initial[0].last_sync)
+            initial[0].current_members, initial[0].max_members, initial[0].status, initial[0].last_sync, initial[0].session_token_encrypted)
         await db.rollback()
-        snapshot = await self.reader(payload["access_token"], email, workspace, db)
+        access_token, session_token = payload["access_token"], None
+        if payload.get("session_token"):
+            from app.services.gopay_tokens import verified_session
+            access_token, session_token, snapshot = await verified_session(self, payload["session_token"], email, workspace, db)
+        else:
+            snapshot = await self.reader(access_token, email, workspace, db)
         await begin_write(db)
         try:
             previous = await db.get(GoPayImportReceipt, request_id, populate_existing=True)
@@ -228,7 +236,7 @@ class GoPayIntegrationService:
                 raise IntegrationError("DUPLICATE_WORKSPACE", "Manager存在重复工作空间")
             team = rows[0] if rows else None
             if before and (not team or (team.id, team.email, team.access_token_encrypted, team.current_members,
-                    team.max_members, team.status, team.last_sync) != before):
+                    team.max_members, team.status, team.last_sync, team.session_token_encrypted) != before):
                 raise IntegrationError("TEAM_CHANGED", "核验期间母号记录发生变化，请重新执行")
             if team is None:
                 team = Team(email=email, account_id=workspace, team_name=email,
@@ -240,8 +248,12 @@ class GoPayIntegrationService:
             elif address(team.email) != email:
                 # Never let an old mother's refresh/session token replace the new owner's AT.
                 team.refresh_token_encrypted = team.session_token_encrypted = team.id_token_encrypted = team.client_id = None
+                team.last_token_refresh_at = None
             team.email = email
-            team.access_token_encrypted = encryption_service.encrypt_token(payload["access_token"])
+            team.access_token_encrypted = encryption_service.encrypt_token(access_token)
+            if session_token:
+                team.session_token_encrypted = encryption_service.encrypt_token(session_token)
+                team.last_token_refresh_at = get_now()
             team.account_role = "account-owner"
             team.managed_seat_type = "default"
             team.encryption_key_id = "default"

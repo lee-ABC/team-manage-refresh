@@ -399,13 +399,17 @@ class ChatGPTService:
             url += f"?exchange_workspace_token=true&workspace_id={account_id}&reason=setCurrentAccount"
             
         headers = {
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-            "Cookie": f"__Secure-next-auth.session-token={session_token}"
+            "Accept": "application/json",
         }
+        from app.services.session_tokens import session_cookie_header, rotated_session_token
+        try:
+            headers["Cookie"] = session_cookie_header(session_token)
+        except ValueError:
+            return {"success": False, "error": "会话刷新凭据格式无效"}
         
-        # 对于刷新请求，如果未提供 identifier，我们使用 session_token 的前 8 位作为临时隔离
+        # 未提供 identifier 时使用会话摘要隔离，不将密钥片段作为标识
         if identifier == "default":
-            identifier = f"st_{session_token[:8]}"
+            identifier = "st_" + hashlib.sha256(session_token.encode()).hexdigest()[:16]
 
         session = await self._get_session(db_session, identifier)
         try:
@@ -413,7 +417,7 @@ class ChatGPTService:
             headers["Referer"] = "https://chatgpt.com/"
             headers["Connection"] = "keep-alive"
             
-            response = await session.get(url, headers=headers)
+            response = await session.get(url, headers=headers, allow_redirects=False)
             if response.status_code == 200:
                 try:
                     data = response.json()
@@ -421,7 +425,7 @@ class ChatGPTService:
                     return {"success": False, "error": "无法解析会话 JSON 响应"}
                 
                 at = data.get("accessToken")
-                st = data.get("sessionToken")
+                st = rotated_session_token(data, getattr(response, "headers", {}))
                 id_token = data.get("idToken") or data.get("id_token")
                 if at:
                     return {
