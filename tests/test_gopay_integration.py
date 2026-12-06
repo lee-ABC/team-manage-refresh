@@ -8,7 +8,7 @@ from uuid import uuid4
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from app.database import Base
-from app.models import Team, RedemptionCode, GoPayImportReceipt, GoPayRedemptionAttempt, RedemptionRecord
+from app.models import Team, RedemptionCode, GoPayImportReceipt, GoPayRedemptionAttempt, RedemptionRecord, TeamEmailMapping
 from app.services.encryption import encryption_service
 from app.services.gopay import GoPayIntegrationService, IntegrationError, standard_snapshot, utc_iso
 from app.services.gopay_redemption import redeem_bound_code, verify_bound_code
@@ -73,6 +73,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         class ChatGPT:
             async def send_invite(inner, token, workspace, email, db, **options):
                 self.posts.append((workspace, email, options))
+                if self.post_mode == 'success_unseen':
+                    return {'success': True, 'status_code': 200, 'data': {'account_invites': []}}
                 if self.post_mode == 'success':
                     self.snapshot = live_snapshot(available=0, extra_invites=[{
                         'id': 'invite-standard', 'email_address': email, 'status': 2, 'seat_type': 'default'}])
@@ -182,7 +184,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result['success'])
         self.assertEqual(self.posts, [])
 
-    async def test_redemption_invites_default_once_and_records_independent_readback(self):
+    async def test_redemption_invites_default_once_and_records_http_success(self):
         data = await self.imported()
         async with self.sessions() as db:
             result = await redeem_bound_code('child@example.test', data['codes'][0], None, db, self.service)
@@ -193,6 +195,123 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.posts), 1)
         self.assertEqual(self.posts[0][2]['seat_type'], 'default')
         self.assertTrue(self.posts[0][2]['single_attempt'])
+
+    async def test_http_200_completes_without_waiting_for_visibility_and_replays_locally(self):
+        self.post_mode = 'success_unseen'
+        data = await self.imported()
+        self.reads.clear()
+        async with self.sessions() as db:
+            result = await redeem_bound_code('child@example.test', data['codes'][0], None, db, self.service)
+            self.assertTrue(result['success'], result)
+            code = (await db.execute(select(RedemptionCode))).scalar_one()
+            attempt = (await db.execute(select(GoPayRedemptionAttempt))).scalar_one()
+            mapping = (await db.execute(select(TeamEmailMapping))).scalar_one()
+            self.assertEqual((code.status, code.used_by_email, code.used_team_id), ('used', 'child@example.test', data['teamId']))
+            self.assertEqual((attempt.state, attempt.http_status, mapping.status), ('accepted', 200, 'invited'))
+            self.assertEqual(await db.scalar(select(func.count(RedemptionRecord.id))), 1)
+            self.assertEqual((await db.get(Team, data['teamId'])).current_members, 2)
+        self.assertEqual(len(self.reads), 1, 'No post-invite GET may delay HTTP 200 success')
+
+        async def unavailable_reader(*_args):
+            raise AssertionError('Completed receipt must not require another upstream GET')
+        self.service.reader = unavailable_reader
+        async with self.sessions() as db:
+            again = await redeem_bound_code('child@example.test', data['codes'][0], None, db, self.service)
+            other = await redeem_bound_code('other@example.test', data['codes'][0], None, db, self.service)
+            self.assertTrue(again['success'], again)
+            self.assertFalse(other['success'])
+            self.assertEqual(await db.scalar(select(func.count(RedemptionRecord.id))), 1)
+        self.assertEqual(len(self.posts), 1)
+
+    async def test_http_200_is_the_explicit_contract_even_with_an_empty_or_error_body(self):
+        data = await self.imported()
+        async def raw_success(*_args, **_kwargs):
+            return {'success': False, 'status_code': 200, 'data': {'error': 'fixture-business-error'}}
+        self.service.chatgpt.send_invite = raw_success
+        async with self.sessions() as db:
+            result = await redeem_bound_code('child@example.test', data['codes'][0], None, db, self.service)
+            self.assertTrue(result['success'], result)
+            self.assertEqual((await db.execute(select(RedemptionCode))).scalar_one().status, 'used')
+
+    async def test_accepted_seat_survives_stale_refresh_and_reimport_until_observed(self):
+        self.post_mode = 'success_unseen'
+        data = await self.imported()
+        async with self.sessions() as db:
+            self.assertTrue((await redeem_bound_code('child@example.test', data['codes'][0], None, db, self.service))['success'])
+        for method in (self.service.sync_managed_team, self.service.managed_members):
+            async with self.sessions() as db:
+                team = await db.get(Team, data['teamId'])
+                await method(team, db)
+                self.assertEqual((team.current_members, team.status), (2, 'full'))
+        self.assertEqual((await self.imported())['generatedCount'], 0)
+        self.snapshot = live_snapshot(available=0, extra_invites=[{
+            'id': 'now-visible', 'email_address': 'child@example.test', 'status': 2, 'seat_type': 'default'}])
+        async with self.sessions() as db:
+            await self.service.sync_managed_team(await db.get(Team, data['teamId']), db)
+            self.assertEqual((await db.execute(select(GoPayRedemptionAttempt))).scalar_one().state, 'invited')
+            self.assertEqual((await db.get(Team, data['teamId'])).current_members, 2)
+        # Once independently observed, a later real removal must free capacity.
+        self.snapshot = live_snapshot()
+        async with self.sessions() as db:
+            await self.service.sync_managed_team(await db.get(Team, data['teamId']), db)
+            self.assertEqual((await db.get(Team, data['teamId'])).current_members, 1)
+            self.assertEqual((await db.execute(select(RedemptionCode))).scalar_one().status, 'used')
+
+    async def test_second_code_cannot_reinvite_an_accepted_but_not_yet_visible_email(self):
+        self.snapshot.update(paid=3, available=2)
+        self.post_mode = 'success_unseen'
+        data = await self.imported()
+        for index, code in enumerate(data['codes']):
+            async with self.sessions() as db:
+                result = await redeem_bound_code('child@example.test', code, None, db, self.service)
+                self.assertEqual(result['success'], index == 0, result)
+        self.assertEqual(len(self.posts), 1)
+
+    async def test_admin_status_sync_cannot_reset_an_inflight_bound_redemption(self):
+        from app.services.redemption import RedemptionService
+        data = await self.imported()
+        async def accept_while_admin_lists(*_args, **_kwargs):
+            async with self.sessions() as other:
+                await RedemptionService()._sync_pool_code_statuses(other)
+            return {'success': True, 'status_code': 200}
+        self.service.chatgpt.send_invite = accept_while_admin_lists
+        async with self.sessions() as db:
+            result = await redeem_bound_code('child@example.test', data['codes'][0], None, db, self.service)
+            self.assertTrue(result['success'], result)
+
+    async def test_pending_bound_code_survives_status_sync_even_after_expiry(self):
+        from app.services.redemption import RedemptionService
+        self.post_mode = 'unknown'
+        data = await self.imported()
+        async with self.sessions() as db:
+            await redeem_bound_code('child@example.test', data['codes'][0], None, db, self.service)
+            code = (await db.execute(select(RedemptionCode))).scalar_one()
+            for expiry in (get_now() + timedelta(days=1), get_now() - timedelta(days=1)):
+                code.expires_at = expiry
+                await db.commit()
+                await RedemptionService()._sync_pool_code_statuses(db)
+                self.assertEqual(code.status, 'redeeming')
+
+    async def test_failed_success_commit_does_not_report_success_or_duplicate_invitation(self):
+        self.post_mode = 'success_unseen'
+        data = await self.imported()
+        async with self.sessions() as db:
+            real_commit = db.commit
+            commits = 0
+            async def fail_final_commit():
+                nonlocal commits
+                commits += 1
+                if commits == 2:
+                    raise RuntimeError('fixture final transaction failure')
+                await real_commit()
+            db.commit = fail_final_commit
+            result = await redeem_bound_code('child@example.test', data['codes'][0], None, db, self.service)
+            self.assertFalse(result['success'])
+        async with self.sessions() as db:
+            self.assertEqual((await db.execute(select(RedemptionCode))).scalar_one().status, 'redeeming')
+            self.assertEqual(await db.scalar(select(func.count(RedemptionRecord.id))), 0)
+            self.assertFalse((await redeem_bound_code('child@example.test', data['codes'][0], None, db, self.service))['success'])
+        self.assertEqual(len(self.posts), 1)
 
     async def test_unknown_invite_is_reserved_and_never_reposted(self):
         self.post_mode = 'unknown'

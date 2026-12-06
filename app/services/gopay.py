@@ -164,7 +164,7 @@ class GoPayIntegrationService:
     async def unresolved_count(self, team_id, workspace_id, snapshot, db):
         emails = (await db.execute(select(GoPayRedemptionAttempt.email).where(
             GoPayRedemptionAttempt.team_id == team_id, GoPayRedemptionAttempt.workspace_id == workspace_id,
-            GoPayRedemptionAttempt.state.in_(("submitted", "unknown"))
+            GoPayRedemptionAttempt.state.in_(("submitted", "unknown", "accepted"))
         ))).scalars().all()
         return len({address(value) for value in emails} - snapshot["visible_emails"])
 

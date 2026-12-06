@@ -89,6 +89,10 @@ class RedemptionService:
     @staticmethod
     def _sync_code_status_fields(redemption_code: RedemptionCode) -> bool:
         """按当前时间同步兑换码状态，避免状态被错误地长期停留在过期态。"""
+        # A bound invitation's durable receipt owns its pending state. Listing
+        # codes must not reset an in-flight/unknown invitation to unused.
+        if redemption_code.bound_team_id is not None and redemption_code.status == "redeeming":
+            return False
         now = get_now()
         original_status = redemption_code.status
 

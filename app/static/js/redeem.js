@@ -200,6 +200,10 @@ function getFriendlyRedeemErrorMessage(rawMessage, statusCode = 0) {
     const lower = message.toLowerCase();
     const includesAny = (...keywords) => keywords.some(keyword => lower.includes(String(keyword).toLowerCase()));
 
+    if (includesAny('待核对', '上游拒绝标准席位邀请')) {
+        return message;
+    }
+
     if (includesAny('兑换失败次数过多')) {
         const marker = '最后报错:';
         const index = message.lastIndexOf(marker);

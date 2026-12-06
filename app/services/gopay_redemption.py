@@ -34,22 +34,35 @@ async def verify_bound_code(code, db):
 
 
 def success(team):
-    return {"success": True, "message": "兑换成功，标准席位邀请已核验，请查收邮箱。",
+    return {"success": True, "message": "兑换成功，标准席位邀请已发送，请查收邮箱并接受邀请。",
             "team_info": {"id": team.id, "team_name": team.team_name, "email": team.email,
                           "expires_at": utc_iso(team.expires_at)}}
 
 
 async def finish_visible(team, attempt, snapshot, db):
-    """Caller owns the DB write transaction; no outbound requests here."""
     if attempt.email not in snapshot["visible_emails"]:
         return False
+    joined = any(address(row.get("email")) == attempt.email for row in snapshot["members"])
+    return await finish_invitation(team, attempt, db, observed=True, joined=joined)
+
+
+async def finish_invitation(team, attempt, db, *, observed=False, joined=False):
+    """Finalize the original receipt atomically; callers own the write transaction.
+
+    An HTTP 200 is the configured success contract. Until a later GET observes
+    the email, the accepted receipt still reserves its standard seat.
+    """
     code = (await db.execute(select(RedemptionCode).where(RedemptionCode.code == attempt.code))).scalar_one_or_none()
-    if not code or code.bound_team_id != team.id or code.bound_workspace_id != team.account_id or attempt.team_id != team.id or attempt.workspace_id != team.account_id or attempt.state not in ("submitted", "unknown"):
+    if not code or code.bound_team_id != team.id or code.bound_workspace_id != team.account_id or attempt.team_id != team.id or attempt.workspace_id != team.account_id or attempt.state not in ("submitted", "unknown", "accepted"):
         return False
-    if code.status != "redeeming":
+    if attempt.state == "accepted":
+        if not observed or code.status != "used" or code.used_by_email != attempt.email or code.used_team_id != team.id:
+            return False
+    elif code.status != "redeeming":
         return False
-    code.status, code.used_by_email, code.used_team_id, code.used_at = "used", attempt.email, team.id, get_now()
-    attempt.state, attempt.updated_at = "invited", get_now()
+    else:
+        code.status, code.used_by_email, code.used_team_id, code.used_at = "used", attempt.email, team.id, get_now()
+    attempt.state, attempt.updated_at = "invited" if observed else "accepted", get_now()
     previous = (await db.execute(select(RedemptionRecord.id).where(RedemptionRecord.code == code.code,
         RedemptionRecord.email == attempt.email, RedemptionRecord.team_id == team.id))).first()
     if not previous:
@@ -57,7 +70,6 @@ async def finish_visible(team, attempt, snapshot, db):
             account_id=team.account_id, is_warranty_redemption=False))
     mapping = (await db.execute(select(TeamEmailMapping).where(TeamEmailMapping.team_id == team.id,
         TeamEmailMapping.email == attempt.email))).scalar_one_or_none()
-    joined = any(address(row.get("email")) == attempt.email for row in snapshot["members"])
     if not mapping:
         mapping = TeamEmailMapping(team_id=team.id, email=attempt.email, source="redeem", is_admin_invited=False)
         db.add(mapping)
@@ -68,7 +80,7 @@ async def finish_visible(team, attempt, snapshot, db):
 async def reconcile_visible(team, snapshot, db):
     rows = (await db.execute(select(GoPayRedemptionAttempt).where(GoPayRedemptionAttempt.team_id == team.id,
         GoPayRedemptionAttempt.workspace_id == team.account_id,
-        GoPayRedemptionAttempt.state.in_(("submitted", "unknown"))))).scalars().all()
+        GoPayRedemptionAttempt.state.in_(("submitted", "unknown", "accepted"))))).scalars().all()
     for row in rows:
         await finish_visible(team, row, snapshot, db)
 
@@ -90,6 +102,14 @@ async def redeem_bound_code(email, code_text, requested_team_id, db, service=Non
             team = await db.get(Team, team_id, populate_existing=True)
             if not team or team.managed_seat_type != "default" or team.pool_type != "normal":
                 raise IntegrationError("TEAM_UNAVAILABLE", "绑定母号已变化或不可用")
+            code = await db.get(RedemptionCode, code_id, populate_existing=True)
+            attempt = await db.get(GoPayRedemptionAttempt, code_text, populate_existing=True)
+            if attempt and attempt.state in ("accepted", "invited"):
+                if not code or code.bound_team_id != team_id or code.bound_workspace_id != team.account_id or attempt.team_id != team_id or attempt.workspace_id != team.account_id or attempt.email != email or code.status != "used" or code.used_by_email != email or code.used_team_id != team_id:
+                    raise IntegrationError("CODE_CHANGED", "原兑换码使用记录已变化，请核对后继续")
+                result = success(team)
+                await db.rollback()
+                return result
             original = (team.email, team.account_id, team.access_token_encrypted)
             token = encryption_service.decrypt_token(team.access_token_encrypted)
             snapshot = await service.reader(token, address(team.email), team.account_id, db)
@@ -101,10 +121,10 @@ async def redeem_bound_code(email, code_text, requested_team_id, db, service=Non
             attempt = await db.get(GoPayRedemptionAttempt, code_text, populate_existing=True)
             if attempt and (attempt.team_id != team_id or attempt.workspace_id != team.account_id):
                 raise IntegrationError("SOURCE_CHANGED", "原邀请断点属于其他空间，未重复发送")
-            if attempt and attempt.state in ("submitted", "unknown", "invited"):
+            if attempt and attempt.state in ("submitted", "unknown", "accepted", "invited"):
                 if attempt.email != email:
                     raise IntegrationError("CODE_IN_USE", "此兑换码已有其他邮箱的邀请记录")
-                if attempt.state == "invited":
+                if attempt.state in ("accepted", "invited"):
                     if code.status != "used" or code.used_by_email != email or code.used_team_id != team_id:
                         raise IntegrationError("CODE_CHANGED", "原兑换码使用记录已变化，请核对后继续")
                     result = success(team)
@@ -122,7 +142,7 @@ async def redeem_bound_code(email, code_text, requested_team_id, db, service=Non
                 GoPayRedemptionAttempt.team_id == team_id,
                 GoPayRedemptionAttempt.workspace_id == team.account_id,
                 GoPayRedemptionAttempt.email == email,
-                GoPayRedemptionAttempt.state.in_(("submitted", "unknown")),
+                GoPayRedemptionAttempt.state.in_(("submitted", "unknown", "accepted")),
                 GoPayRedemptionAttempt.code != code_text,
             ))).first()
             if unresolved_email:
@@ -154,10 +174,11 @@ async def redeem_bound_code(email, code_text, requested_team_id, db, service=Non
                 result = {"success": False, "status_code": 0}
             http_status = int(result.get("status_code") or 0)
             after = None
-            try:
-                after = await service.reader(token, address(mother_email), workspace, db)
-            except Exception:
-                pass
+            if http_status != 200:
+                try:
+                    after = await service.reader(token, address(mother_email), workspace, db)
+                except Exception:
+                    pass
             await begin_write(db)
             team = await db.get(Team, team_id, populate_existing=True)
             attempt = await db.get(GoPayRedemptionAttempt, code_text, populate_existing=True)
@@ -165,13 +186,15 @@ async def redeem_bound_code(email, code_text, requested_team_id, db, service=Non
             if not team or (team.email, team.account_id, team.access_token_encrypted) != original or team.managed_seat_type != "default" or team.pool_type != "normal" or not attempt or attempt.team_id != team_id or attempt.workspace_id != workspace or attempt.attempt_id != attempt_id or attempt.state != "submitted" or not code or code.status != "redeeming" or code.bound_team_id != team_id or code.bound_workspace_id != workspace:
                 raise IntegrationError("ATTEMPT_CHANGED", "原邀请断点已变化，未重复发送")
             attempt.http_status = http_status
-            confirmed = bool(not 400 <= http_status < 500 and after and await finish_visible(team, attempt, after, db))
+            confirmed = await finish_invitation(team, attempt, db) if http_status == 200 else bool(
+                not 400 <= http_status < 500 and after and await finish_visible(team, attempt, after, db))
             if not confirmed:
                 if 400 <= http_status < 500:
                     attempt.state, code.status = "rejected", "unused"
                 else:
                     attempt.state = "unknown"
-            await service.apply_snapshot(team, after or snapshot, db)
+            if http_status != 200:
+                await service.apply_snapshot(team, after or snapshot, db)
             await db.commit()
             if confirmed:
                 return success(team)
